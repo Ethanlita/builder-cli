@@ -15,6 +15,8 @@ English version: [auth.md](./auth.md)
 
 `xb` 作为 xbuilder 这个 app 下的一个 public OAuth client 接入，使用授权码加 PKCE，和 XBuilder 网页的登录方式相同。产品 API 接受 xbuilder app 下任意 client 签发的用户令牌，所以登录后可以直接调用项目、课程等接口。
 
+授权入口按 [Account facades](https://github.com/goplus/builder/blob/dev/docs/product/account-facades.zh.md) 的契约接入 Account Web。按那份设计，打开授权页需要一个 60 秒内有效、只能用一次的入口凭证。用户不一定在 60 秒内打开浏览器，所以 `xb` 不直接给出授权页地址，而是给出本机监听上的起始地址：浏览器打开起始地址时，`xb` 现取一个入口凭证，再把浏览器跳转到授权页。
+
 ```mermaid
 sequenceDiagram
     participant CLI as xb
@@ -22,13 +24,19 @@ sequenceDiagram
     participant B as 浏览器
     CLI->>CLI: 监听 127.0.0.1 的随机端口，生成 state 与 PKCE
     CLI->>API: POST /account/oauth/par
-    API-->>CLI: request_uri
-    CLI->>B: 打开 /account/oauth/authorize
-    B->>API: 已有账号会话则直接授权，否则先进登录页
+    API-->>CLI: request_uri、恢复凭证
+    CLI->>B: 打开 http://127.0.0.1:<端口>/
+    B->>CLI: 请求起始地址
+    CLI->>API: POST /account/authorization-requests/entry
+    API-->>CLI: 入口凭证
+    CLI-->>B: 跳转到 /account/oauth/authorize
+    B->>API: 展示当前账号或登录，用户确认授权
     API-->>B: 跳转到 http://127.0.0.1:<端口>/callback?code=…&state=…
     B->>CLI: 回调
     CLI->>API: POST /account/oauth/token（授权码 + code_verifier）
     API-->>CLI: access token、refresh token
+    CLI->>API: GET /user
+    API-->>CLI: 用户 ID、用户名
     CLI->>CLI: 保存凭证
 ```
 
@@ -36,20 +44,23 @@ sequenceDiagram
 
 | 步骤 | 请求 |
 | - | - |
-| PAR | `response_type=code`、`client_id`、`redirect_uri`、`state`、`code_challenge`、`code_challenge_method=S256`、`scope=account:user:read` |
-| 授权 | `GET /account/oauth/authorize?client_id=…&request_uri=…` |
+| PAR | `response_type=code`、`client_id`、`redirect_uri`、`state`、`code_challenge`、`code_challenge_method=S256`、`scope=account:user:read`。响应除 `request_uri` 外还有 `xbuilder_recovery_token` |
+| 准备入口 | `POST /account/authorization-requests/entry`，传 `clientID`、`requestURI`、`recoveryToken`，得到入口凭证 |
+| 授权 | `GET /account/oauth/authorize?client_id=…&request_uri=…&xbuilder_entry_token=…` |
 | 换令牌 | `grant_type=authorization_code`、`client_id`、`redirect_uri`、`code`、`code_verifier` |
 | 续期 | `grant_type=refresh_token`、`client_id`、`refresh_token` |
 | 退出 | `POST /account/oauth/revoke`，传 `client_id` 和 refresh token |
 
 所有接口都在环境的后端地址下，登录页地址由后端在跳转中给出，`xb` 不需要知道。
 
-回调必须校验 `state`。本机监听只接受一次回调，收到后给浏览器返回一个"可以关闭此页面"的页面并立即关闭。
+本机监听提供两个地址：
 
-登录有两个时限：
+- 起始地址 `/`：每次被打开都取一个新的入口凭证并跳转到授权页。登录完成前可以重复打开
+- 回调地址 `/callback`：必须校验 `state`，只接受一次回调，收到后给浏览器返回一个"可以关闭此页面"的页面，然后监听关闭
 
-- PAR 返回的 `request_uri` 有效期 10 分钟，必须在此之前用它打开授权页
-- `xb` 从打印授权地址起最多等待回调 15 分钟，超时则登录失败
+恢复凭证和 PKCE verifier 只留在 `xb` 进程内，不出现在任何地址里，也不写入磁盘。
+
+`request_uri` 自创建起有效 10 分钟，授权必须在此之前完成。`xb` 等待回调到这个时限为止，超时则调用 `POST /account/authorization-requests/cancel` 取消这次请求，登录失败。
 
 ## 用令牌登录
 
@@ -68,19 +79,21 @@ sequenceDiagram
 
 取得环境和令牌之后：
 
-1. 用这个令牌请求 `GET /user`，成功则得到用户名，失败则报错，不创建会话
-2. 创建会话 `<用户名>@<环境名>` 并保存令牌，新会话成为当前会话
+1. 用这个令牌请求 `GET /user`，成功则得到用户 ID 和用户名，失败则报错，不创建会话
+2. 创建或更新该环境下这个用户的会话并保存令牌，这个会话成为当前会话
 3. 打印得到的会话名
 
 用令牌登录的会话与浏览器登录的会话有以下区别：
 
-- 不续期，也不使用续期的锁
+- 不续期
 - `xb` 无法得知令牌的到期时间：令牌不透明，而查询令牌状态的接口只对 confidential client 开放。接口返回 401 时，`xb` 删除该会话的凭证，把会话标为已失效，并按认证错误报错
 - `xb auth logout` 只删除本地凭证，不撤销令牌：撤销接口只接受签发给请求方 client 的令牌，而这个令牌可能签发给别的 client。需要作废令牌时，由管理员在管理后台撤销
 
 这种令牌有效期长，泄露后在到期或被撤销前一直可用。能用浏览器登录时应使用浏览器登录。
 
 ## 依赖的后端改动
+
+登录流程以 Account facades 的后端实现上线为前提。除此之外还需要一处改动。
 
 后端现在要求回调地址整串一致，端口也算在内。`xb` 每次监听的端口不固定，因此需要后端按 [RFC 8252 第 7.3 节](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)放开：
 
@@ -141,22 +154,24 @@ xb env remove <名称>
 
 ## 会话
 
-一个会话是一个环境加上在该环境登录的一个账号，名称为 `<用户名>@<环境名>`，例如 `curator@staging`。同一个环境可以有多个会话，对应不同账号。
+一个会话是一个环境加上在该环境登录的一个账号。同一个环境可以有多个会话，对应不同账号。
 
-XBuilder 的用户名只包含字母、数字、`_`、`-`。后端返回的用户名不符合这个规则时，`xb auth login` 报错，不创建会话。
+会话以环境名称和用户 ID 为标识。用户名可以修改，不作为标识。登录取得令牌后，`xb` 请求 `GET /user` 得到用户 ID 和用户名。
+
+会话的名称是 `<用户名>@<环境名>`，例如 `curator@staging`，用于显示和 `--session` 参数。名称在每次登录时按当时的用户名更新，所以用户改名后再登录，更新的是原来的会话，不会多出一个会话。登录得到的名称与同一环境里另一个会话的名称相同时（那个账号已改名，原用户名被别人使用），另一个会话的名称改为 `<用户 ID>@<环境名>`，到它下次登录时再更新。
 
 `xb` 记录一个当前会话。`xb auth login` 成功后，新会话成为当前会话；`xb auth switch` 改变当前会话。
 
 命令使用哪个会话：
 
-1. 命令带 `--session <名称>` 时使用它
+1. 命令带 `--session <名称>` 时使用它。在项目目录内，它必须是项目所属环境的会话，否则报错，不会访问别的环境
 2. 在项目目录内时，只使用项目所属环境的会话（见下）：当前会话属于该环境则使用它；否则该环境只有一个会话时使用它；否则报错，并列出该环境的会话
 3. 其他情况使用当前会话
 4. 没有当前会话时报错，并列出已有的会话
 
 不设隐含的默认环境。线上有海外和国内两套，猜错会登录到另一套账号。
 
-授权页没有确认步骤：浏览器在账号页登录着哪个账号，`xb auth login` 得到的就是哪个账号的会话。在同一个环境登录第二个账号前，需要先在浏览器的账号页换好账号。`xb auth login` 完成后打印得到的会话名。
+浏览器里已有账号登录状态时，授权页展示当前账号，并提供继续和改用其他登录方式的入口。在同一个环境登录第二个账号时，在这一页改用其他登录方式。`xb auth login` 完成后打印得到的会话名。
 
 ### 项目目录
 
@@ -179,11 +194,11 @@ XBuilder 的用户名只包含字母、数字、`_`、`-`。后端返回的用�
 凭证文件的规则：
 
 - 文件在用户配置目录的 `xb/credentials/` 下，每个会话一个。该目录仅本人可访问
-- 文件名是会话名的十六进制编码，不直接使用会话名。`xb/locks/` 下的锁文件相同
+- 文件名是 `<用户 ID>@<环境名>`，不使用用户名。`xb/locks/` 下的锁文件相同
 - 文件仅本人可读写。写入时在同一目录下以仅本人可读写的权限新建临时文件，写完后改名替换
 - Windows 上用仅本人可访问的 ACL 达到相同效果
 
-用户配置目录的 `xb/config.json` 保存不属于机密的内容：自行添加的环境、会话列表（名称、环境、用户名、登录方式、凭证存放位置、是否已失效）和当前会话。修改这个文件时先取得它的锁，重新读取后再修改，以写临时文件再改名的方式替换。持有这把锁期间不访问网络。
+用户配置目录的 `xb/config.json` 保存不属于机密的内容：自行添加的环境、会话列表（环境、用户 ID、名称、用户名、登录方式、凭证存放位置、是否已失效）和当前会话。修改这个文件时先取得它的锁，重新读取后再修改，以写临时文件再改名的方式替换。持有这把锁期间不访问网络。
 
 会话的凭证在凭据存储里、而运行时凭据存储不可访问（例如在桌面登录，在沙箱里运行命令）时，按认证错误处理，提示重新登录。
 
@@ -196,6 +211,8 @@ access token 有效期 5 分钟，refresh token 30 天，每次续期后重新�
 
 锁使用操作系统提供的文件锁（`flock`、`LockFileEx`），进程退出时自动释放，不以锁文件是否存在作为判断。等待锁最多 30 秒，续期请求最多 15 秒，超时则以错误退出，不改动凭证。
 
+登录和退出也使用这把会话锁：`xb auth login` 替换已有会话的凭证、`xb auth logout` 删除凭证之前先取得锁。这样正在进行的续期会先完成并写回，然后才被新凭证替换或删除，旧的续期结果不会盖掉新凭证。
+
 续期请求已被后端处理、但本地写入前进程被终止时，本地的 refresh token 已作废，需要重新登录。这种情况不另做处理。
 
 续期返回 `invalid_grant`（令牌过期、被撤销）时，删除该会话的凭证，在 `xb/config.json` 里把会话标为已失效，并按认证错误报错。会话仍留在列表里，重新登录后恢复。
@@ -204,7 +221,7 @@ access token 有效期 5 分钟，refresh token 30 天，每次续期后重新�
 
 | 命令 | 行为 |
 | - | - |
-| `xb auth login [--env <名称>] [--no-browser]` | 登录并创建会话，新会话成为当前会话。默认打开浏览器，同时把授权地址打印到标准错误；`--no-browser` 只打印地址 |
+| `xb auth login [--env <名称>] [--no-browser]` | 登录并创建会话，新会话成为当前会话。默认在浏览器里打开本机的起始地址，同时把这个地址打印到标准错误；`--no-browser` 只打印地址 |
 | `xb auth login --with-token [--env <名称>]` | 用 access token 创建会话，新会话成为当前会话。不打开浏览器。在终端里运行时提示选择环境和输入令牌，否则从标准输入读取令牌 |
 | `xb auth status [--json]` | 列出全部会话：名称、环境、用户名、登录方式、是否为当前会话、是否已失效、凭证存放位置 |
 | `xb auth switch <会话>` | 把当前会话改为指定的会话 |
@@ -245,6 +262,7 @@ run: xb auth login --env staging
       "name": "curator@staging",
       "environment": "staging",
       "apiURL": "https://goplus-builder-api.qiniu.io",
+      "userID": "42",
       "username": "curator",
       "method": "browser",
       "current": true,
@@ -268,14 +286,17 @@ run: xb auth login --env staging
 
 在 staging 上进行：
 
-1. 后端改动合入并部署后，登记 `cli` client
+1. Account facades 和回环地址的后端改动合入并部署后，登记 `cli` client
 2. `xb auth login --env staging` 完成登录，`xb auth status` 显示会话，凭证在系统凭据存储里
 3. 等 access token 过期后，同时运行多条需要认证的命令，全部成功且之后仍处于登录状态
-4. 在浏览器换一个账号后再次登录，得到第二个会话；`xb auth switch` 和 `--session` 都能让命令以对应账号执行
-5. 在凭据存储不可访问的环境里登录，凭证改存文件，第 3 步同样通过
-6. `xb auth logout` 后，原 refresh token 不能再续期
-7. 没有可用会话时运行需要认证的命令，得到认证错误的退出码和提示
-8. 在管理后台签发一个 access token，分别在终端里交互式地、以及通过管道用 `xb auth login --with-token` 登录，登录后命令可用；在管理后台撤销该令牌后，下一条命令把会话标为已失效
+4. 再次登录并在授权页改用另一个账号，得到第二个会话；`xb auth switch` 和 `--session` 都能让命令以对应账号执行
+5. 在网页上修改用户名后再次登录，原会话的名称更新，没有多出会话
+6. 打印起始地址后等待超过 60 秒再打开，登录仍然成功
+7. 续期进行中对同一个会话重新登录，之后命令使用的是新凭证
+8. 在凭据存储不可访问的环境里登录，凭证改存文件，第 3 步同样通过
+9. `xb auth logout` 后，原 refresh token 不能再续期
+10. 没有可用会话时运行需要认证的命令，得到认证错误的退出码和提示
+11. 在管理后台签发一个 access token，分别在终端里交互式地、以及通过管道用 `xb auth login --with-token` 登录，登录后命令可用；在管理后台撤销该令牌后，下一条命令把会话标为已失效
 
 ## 待定
 
