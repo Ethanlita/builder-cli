@@ -101,7 +101,7 @@ An account administrator also registers one client under the xbuilder app in eac
 
 ## Environments
 
-Accounts, projects, and courses are separate in each environment. `xb` needs two settings per environment: the API URL and the `clientID` that environment assigned to the `cli` client. Each environment generates its own random `clientID`. It is not a secret.
+Accounts, projects, and courses are separate in each environment. `xb` needs two settings per environment: the API URL and the `clientID` that environment assigned to the `cli` client. Each environment generates its own random `clientID`. It is not a secret. Only browser sign-in uses the `clientID`; an environment without one supports token sign-in only.
 
 Built-in environments:
 
@@ -114,7 +114,7 @@ Built-in environments:
 Users add other environments (temporary test environments, a local backend). They are saved in the user configuration:
 
 ```
-xb env add <name> --api-url <API URL> --client-id <clientID>
+xb env add <name> --api-url <API URL> [--client-id <clientID>]
 xb env list [--json]
 xb env remove <name>
 ```
@@ -287,5 +287,4 @@ On staging:
 
 ## Open questions
 
-- Names of the built-in environments
 - On macOS an unsigned `xb` triggers a keychain prompt on first access after each upgrade. Whether to sign releases
