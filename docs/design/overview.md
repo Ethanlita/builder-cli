@@ -31,7 +31,7 @@ Commands that take a project directory default to the current directory. `xb run
 Two phases:
 
 - **Phase 1: token sign-in.** Environments, sessions, credential storage, and `xb auth login --with-token`, working end to end on staging. It does not depend on backend changes that are not deployed yet
-- **Phase 2: browser sign-in.** Uses Account facades and depends on goplus/builder-backend#422 being deployed, plus the backend change for loopback redirect ports. A PR can be prepared from the design before then
+- **Phase 2: browser sign-in.** Uses Account facades and depends on the backend implementation of the facades redesign (goplus/builder#3927) being deployed. A PR can be prepared from the design before then
 
 Phase 1 needs one change to the sign-in design: `--client-id` on `xb env add` becomes optional, because token sign-in does not use it.
 
@@ -116,7 +116,7 @@ Where skills come from is to be decided. Bundling them in `xb` keeps the command
 1. Sign-in phase 1 (token sign-in)
 2. Project sync and release
 3. Courses, depending on goplus/builder-backend#445
-4. Sign-in phase 2 (browser sign-in), depending on goplus/builder-backend#422 and the loopback backend change
+4. Sign-in phase 2 (browser sign-in), depending on the backend implementation of goplus/builder#3927
 5. Running and editing in the browser, depending on goplus/builder#3793
 
 Local checks and skills do not depend on the backend and can be done in between.

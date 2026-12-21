@@ -31,7 +31,7 @@ English version: [overview.md](./overview.md)
 分两期：
 
 - **第一期：令牌登录**。实现环境、会话、凭证保存和 `xb auth login --with-token`，在 staging 上走通。不依赖尚未上线的后端改动
-- **第二期：浏览器登录**。按 Account facades 接入，依赖 goplus/builder-backend#422 上线，以及回环地址任意端口的后端改动。可以先按设计提交 PR
+- **第二期：浏览器登录**。按 Account facades 接入，依赖 facades 重新设计（goplus/builder#3927）的后端实现上线。可以先按设计提交 PR
 
 第一期需要对登录设计做一处调整：`xb env add` 的 `--client-id` 改为可选，因为令牌登录用不到它。
 
@@ -116,7 +116,7 @@ skill 的来源待定：打包在 `xb` 中可以保证 skill 描述的命令与 
 1. 登录第一期（令牌登录）
 2. 项目同步与发布
 3. 课程管理，依赖 goplus/builder-backend#445
-4. 登录第二期（浏览器登录），依赖 goplus/builder-backend#422 和回环地址的后端改动
+4. 登录第二期（浏览器登录），依赖 goplus/builder#3927 的后端实现
 5. 在浏览器中运行和编辑，依赖 goplus/builder#3793
 
 本地检查和 skill 不依赖后端，可以穿插进行。
