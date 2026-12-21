@@ -15,7 +15,7 @@ English version: [auth.md](./auth.md)
 
 `xb` 作为 xbuilder 这个 app 下的一个 public OAuth client 接入，使用授权码加 PKCE，和 XBuilder 网页的登录方式相同。产品 API 接受 xbuilder app 下任意 client 签发的用户令牌，所以登录后可以直接调用项目、课程等接口。
 
-授权入口按 [Account facades](https://github.com/goplus/builder/blob/dev/docs/product/account-facades.zh.md) 的契约接入 Account Web。按那份设计，打开授权页需要一个 60 秒内有效、只能用一次的入口凭证。用户不一定在 60 秒内打开浏览器，所以 `xb` 不直接给出授权页地址，而是给出本机监听上的起始地址：浏览器打开起始地址时，`xb` 现取一个入口凭证，再把浏览器跳转到授权页。
+授权按 [Account facades](https://github.com/goplus/builder/blob/dev/docs/product/account-facades.zh.md) 接入 Account Web，以 goplus/builder#3927 的重新设计为准。`xb` 是原生应用，按 [RFC 8252 第 6 节](https://www.rfc-editor.org/rfc/rfc8252.html#section-6)在系统浏览器中打开授权地址，不使用内嵌的 WebView。
 
 ```mermaid
 sequenceDiagram
@@ -24,13 +24,9 @@ sequenceDiagram
     participant B as 浏览器
     CLI->>CLI: 监听 127.0.0.1 的随机端口，生成 state 与 PKCE
     CLI->>API: POST /account/oauth/par
-    API-->>CLI: request_uri、恢复凭证
-    CLI->>B: 打开 http://127.0.0.1:<端口>/
-    B->>CLI: 请求起始地址
-    CLI->>API: POST /account/authorization-requests/entry
-    API-->>CLI: 入口凭证
-    CLI-->>B: 跳转到 /account/oauth/authorize
-    B->>API: 展示当前账号或登录，用户确认授权
+    API-->>CLI: request_uri、expires_in
+    CLI->>B: 打开 /account/oauth/authorize?client_id=…&request_uri=…
+    B->>API: 跳转到 Account Web，展示当前账号或登录，用户确认授权
     API-->>B: 跳转到 http://127.0.0.1:<端口>/callback?code=…&state=…
     B->>CLI: 回调
     CLI->>API: POST /account/oauth/token（授权码 + code_verifier）
@@ -44,23 +40,19 @@ sequenceDiagram
 
 | 步骤 | 请求 |
 | - | - |
-| PAR | `response_type=code`、`client_id`、`redirect_uri`、`state`、`code_challenge`、`code_challenge_method=S256`、`scope=account:user:read`。响应除 `request_uri` 外还有 `xbuilder_recovery_token` |
-| 准备入口 | `POST /account/authorization-requests/entry`，传 `clientID`、`requestURI`、`recoveryToken`，得到入口凭证 |
-| 授权 | `GET /account/oauth/authorize?client_id=…&request_uri=…&xbuilder_entry_token=…` |
+| PAR | `response_type=code`、`client_id`、`redirect_uri`、`state`、`code_challenge`、`code_challenge_method=S256`、`scope=account:user:read`。响应包含 `request_uri` 和 `expires_in` |
+| 授权 | `GET /account/oauth/authorize?client_id=…&request_uri=…`，只带这两个参数 |
 | 换令牌 | `grant_type=authorization_code`、`client_id`、`redirect_uri`、`code`、`code_verifier` |
 | 续期 | `grant_type=refresh_token`、`client_id`、`refresh_token` |
 | 退出 | `POST /account/oauth/revoke`，传 `client_id` 和 refresh token |
 
-所有接口都在环境的后端地址下，登录页地址由后端在跳转中给出，`xb` 不需要知道。
+所有接口都在环境的后端地址下，Account Web 的地址由后端在跳转中给出，`xb` 不需要知道。
 
-本机监听提供两个地址：
+本机监听只提供回调地址 `/callback`。回调必须带 `state`，还要带 `code` 或 `error` 之一，三者都不能重复或为空。`xb` 只接受 `state` 与本次请求一致的一次回调，收到后给浏览器返回一个"可以关闭此页面"的页面，然后关闭监听。回调带 `error` 时登录失败，不兑换授权码。`access_denied` 也可能表示交互已经失效，所以 `xb` 只报告登录未完成，不认定用户拒绝了授权。
 
-- 起始地址 `/`：每次被打开都取一个新的入口凭证并跳转到授权页。登录完成前可以重复打开
-- 回调地址 `/callback`：必须校验 `state`，只接受一次回调，收到后给浏览器返回一个"可以关闭此页面"的页面，然后监听关闭
+PKCE verifier 只留在 `xb` 进程内，不出现在任何地址里，也不写入磁盘。
 
-恢复凭证和 PKCE verifier 只留在 `xb` 进程内，不出现在任何地址里，也不写入磁盘。
-
-`request_uri` 自创建起有效 10 分钟，授权必须在此之前完成。`xb` 等待回调到这个时限为止，超时则调用 `POST /account/authorization-requests/cancel` 取消这次请求，登录失败。
+`request_uri` 自创建起有效 10 分钟，用户须在此之前打开授权地址。打开后 Account Web 创建交互，交互自创建起有效 20 分钟。`xb` 等待回调最多 30 分钟，超时则关闭监听，登录失败。Account 不提供让接入 app 取消请求的接口，`xb` 关闭监听后也不会再接受这次请求的回调。
 
 ## 用令牌登录
 
@@ -91,17 +83,11 @@ sequenceDiagram
 
 这种令牌有效期长，泄露后在到期或被撤销前一直可用。能用浏览器登录时应使用浏览器登录。
 
-## 依赖的后端改动
+## 后端依赖
 
-登录流程以 Account facades 的后端实现上线为前提。除此之外还需要一处改动。
+登录流程以 Account facades 重新设计（goplus/builder#3927）的后端实现上线为前提。
 
-后端现在要求回调地址整串一致，端口也算在内。`xb` 每次监听的端口不固定，因此需要后端按 [RFC 8252 第 7.3 节](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)放开：
-
-- 登记的回调是 `http` 且主机为回环 IP（`127.0.0.1` 或 `[::1]`）时，匹配请求中的回调地址不比较端口，其余部分仍精确匹配
-- `localhost` 和其他地址不受影响
-- 授权码仍保存请求实际使用的完整回调地址，换令牌时逐字比较，这部分不变
-
-改动位置在 builder-backend 的 `internal/account/auth_flow_service.go`（`clientAllowsRedirectURI`），同时更新 goplus/builder 的账号产品文档和技术文档中关于回调精确匹配的描述。
+`xb` 每次监听的端口不固定。按那份设计，应用类型为 `native` 的 client 使用 HTTP 回环 IP 回调时，PAR 中的回调地址只有端口可以与登记值不同，符合 [RFC 8252 第 7.3 节](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)；换令牌时仍须使用 PAR 中的完整地址。因此不需要另外的后端改动。
 
 每个环境还需要账号管理员在 xbuilder app 下登记一个 client：
 
@@ -109,6 +95,7 @@ sequenceDiagram
 | - | - |
 | 名称 | `cli` |
 | 类型 | public |
+| 应用类型 | `native` |
 | 授权方式 | `authorization_code`、`refresh_token` |
 | 回调地址 | `http://127.0.0.1/callback` |
 
@@ -221,7 +208,7 @@ access token 有效期 5 分钟，refresh token 30 天，每次续期后重新�
 
 | 命令 | 行为 |
 | - | - |
-| `xb auth login [--env <名称>] [--no-browser]` | 登录并创建会话，新会话成为当前会话。默认在浏览器里打开本机的起始地址，同时把这个地址打印到标准错误；`--no-browser` 只打印地址 |
+| `xb auth login [--env <名称>] [--no-browser]` | 登录并创建会话，新会话成为当前会话。默认在系统浏览器里打开授权地址，同时把这个地址打印到标准错误；`--no-browser` 只打印地址 |
 | `xb auth login --with-token [--env <名称>]` | 用 access token 创建会话，新会话成为当前会话。不打开浏览器。在终端里运行时提示选择环境和输入令牌，否则从标准输入读取令牌 |
 | `xb auth status [--json]` | 列出全部会话：名称、环境、用户名、登录方式、是否为当前会话、是否已失效、凭证存放位置 |
 | `xb auth switch <会话>` | 把当前会话改为指定的会话 |
@@ -286,12 +273,12 @@ run: xb auth login --env staging
 
 在 staging 上进行：
 
-1. Account facades 和回环地址的后端改动合入并部署后，登记 `cli` client
+1. Account facades 重新设计的后端实现合入并部署后，把 `cli` client 登记为 `native` 应用
 2. `xb auth login --env staging` 完成登录，`xb auth status` 显示会话，凭证在系统凭据存储里
 3. 等 access token 过期后，同时运行多条需要认证的命令，全部成功且之后仍处于登录状态
 4. 再次登录并在授权页改用另一个账号，得到第二个会话；`xb auth switch` 和 `--session` 都能让命令以对应账号执行
 5. 在网页上修改用户名后再次登录，原会话的名称更新，没有多出会话
-6. 打印起始地址后等待超过 60 秒再打开，登录仍然成功
+6. 打印授权地址后过几分钟再打开，登录仍然成功；在授权页取消后，`xb` 报告登录未完成并退出
 7. 续期进行中对同一个会话重新登录，之后命令使用的是新凭证
 8. 在凭据存储不可访问的环境里登录，凭证改存文件，第 3 步同样通过
 9. `xb auth logout` 后，原 refresh token 不能再续期

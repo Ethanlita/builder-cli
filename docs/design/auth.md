@@ -15,7 +15,7 @@ This document defines how `xb auth` signs in, how credentials are stored, and ho
 
 `xb` is a public OAuth client under the xbuilder app. It uses the authorization code grant with PKCE, the same way the XBuilder web app signs in. The product API accepts user tokens issued to any client under the xbuilder app, so a signed-in `xb` can call the project and course APIs directly.
 
-The authorization entry follows the [Account facades](https://github.com/goplus/builder/blob/dev/docs/product/account-facades.zh.md) contract and uses Account Web. In that design, opening the authorize page needs an entry token that is valid for 60 seconds and can be used once. The user may not open the browser within 60 seconds, so `xb` does not hand out the authorize URL. It hands out a start URL on its local listener: when the browser opens the start URL, `xb` gets a fresh entry token and redirects the browser to the authorize page.
+Authorization goes through Account Web following [Account facades](https://github.com/goplus/builder/blob/dev/docs/product/account-facades.md), as redesigned in goplus/builder#3927. `xb` is a native app, so it opens the authorize URL in the system browser as described in [RFC 8252 section 6](https://www.rfc-editor.org/rfc/rfc8252.html#section-6), never in an embedded WebView.
 
 ```mermaid
 sequenceDiagram
@@ -24,13 +24,9 @@ sequenceDiagram
     participant B as Browser
     CLI->>CLI: Listen on a random port on 127.0.0.1, generate state and PKCE
     CLI->>API: POST /account/oauth/par
-    API-->>CLI: request_uri, recovery token
-    CLI->>B: Open http://127.0.0.1:<port>/
-    B->>CLI: Request the start URL
-    CLI->>API: POST /account/authorization-requests/entry
-    API-->>CLI: entry token
-    CLI-->>B: Redirect to /account/oauth/authorize
-    B->>API: Show the current account or sign in, user confirms
+    API-->>CLI: request_uri, expires_in
+    CLI->>B: Open /account/oauth/authorize?client_id=…&request_uri=…
+    B->>API: Redirect to Account Web, show the current account or sign in, user confirms
     API-->>B: Redirect to http://127.0.0.1:<port>/callback?code=…&state=…
     B->>CLI: Callback
     CLI->>API: POST /account/oauth/token (authorization code + code_verifier)
@@ -44,23 +40,19 @@ Parameters of each step:
 
 | Step | Request |
 | - | - |
-| PAR | `response_type=code`, `client_id`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method=S256`, `scope=account:user:read`. The response carries `xbuilder_recovery_token` in addition to `request_uri` |
-| Prepare entry | `POST /account/authorization-requests/entry` with `clientID`, `requestURI`, `recoveryToken`, returning an entry token |
-| Authorize | `GET /account/oauth/authorize?client_id=…&request_uri=…&xbuilder_entry_token=…` |
+| PAR | `response_type=code`, `client_id`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method=S256`, `scope=account:user:read`. The response carries `request_uri` and `expires_in` |
+| Authorize | `GET /account/oauth/authorize?client_id=…&request_uri=…`, with only these two parameters |
 | Token | `grant_type=authorization_code`, `client_id`, `redirect_uri`, `code`, `code_verifier` |
 | Refresh | `grant_type=refresh_token`, `client_id`, `refresh_token` |
 | Sign out | `POST /account/oauth/revoke` with `client_id` and the refresh token |
 
-All endpoints are under the environment's API URL. The backend supplies the sign-in page URL in its redirect, so `xb` does not need to know it.
+All endpoints are under the environment's API URL. The backend supplies the Account Web URL in its redirect, so `xb` does not need to know it.
 
-The local listener serves two URLs:
+The local listener serves only the callback URL `/callback`. A callback must carry `state` and exactly one of `code` and `error`, none of them repeated or empty. `xb` accepts one callback whose `state` matches this request. It responds with a page saying the tab can be closed, and then the listener shuts down. A callback with `error` fails the sign-in and no code is exchanged. `access_denied` can also mean the interaction expired, so `xb` reports that the sign-in did not complete rather than that the user denied it.
 
-- The start URL `/`: each time it is opened, `xb` gets a new entry token and redirects to the authorize page. It can be opened again until sign-in completes
-- The callback URL `/callback`: it must verify `state` and accepts one callback. It responds with a page saying the tab can be closed, and then the listener shuts down
+The PKCE verifier stays inside the `xb` process. It never appears in a URL and is not written to disk.
 
-The recovery token and the PKCE verifier stay inside the `xb` process. They never appear in a URL and are not written to disk.
-
-The `request_uri` is valid for 10 minutes from creation, and authorization must complete before then. `xb` waits for the callback until that limit. On timeout it cancels the request with `POST /account/authorization-requests/cancel` and the sign-in fails.
+The `request_uri` is valid for 10 minutes from creation, and the user must open the authorize URL before then. Opening it makes Account Web create an interaction, which is valid for 20 minutes from creation. `xb` waits up to 30 minutes for the callback. On timeout it closes the listener and the sign-in fails. Account has no endpoint for a client to cancel a request, and once the listener is closed `xb` no longer accepts a callback for the request.
 
 ## Signing in with a token
 
@@ -91,17 +83,11 @@ A token session differs from a browser session in these ways:
 
 Such a token is long-lived and stays usable after a leak until it expires or is revoked. Use browser sign-in whenever it is possible.
 
-## Required backend change
+## Backend dependencies
 
-The sign-in flow requires the backend implementation of Account facades to be deployed. One more change is needed.
+The sign-in flow requires the backend implementation of the Account facades redesign (goplus/builder#3927) to be deployed.
 
-The backend currently matches redirect URIs as whole strings, port included. `xb` listens on a different port each time, so the backend needs to relax matching as described in [RFC 8252 section 7.3](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3):
-
-- When a registered redirect URI uses `http` and its host is a loopback IP (`127.0.0.1` or `[::1]`), the port is ignored when matching the requested redirect URI. Everything else is still matched exactly
-- `localhost` and all other hosts are unaffected
-- The authorization code still records the full redirect URI used in the request, and the token request still compares it verbatim
-
-The change is in `internal/account/auth_flow_service.go` (`clientAllowsRedirectURI`) in builder-backend. The account product and technical documents in goplus/builder need the matching update where they describe exact redirect URI matching.
+`xb` listens on a different port each time. In that design, when a client with application type `native` uses an HTTP loopback IP redirect URI, only the port of the redirect URI in the PAR may differ from the registered one, as in [RFC 8252 section 7.3](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3). The token request must still use the full URI from the PAR. No other backend change is needed.
 
 An account administrator also registers one client under the xbuilder app in each environment:
 
@@ -109,6 +95,7 @@ An account administrator also registers one client under the xbuilder app in eac
 | - | - |
 | Name | `cli` |
 | Type | public |
+| Application type | `native` |
 | Grant types | `authorization_code`, `refresh_token` |
 | Redirect URI | `http://127.0.0.1/callback` |
 
@@ -221,7 +208,7 @@ When a refresh returns `invalid_grant` (the token expired or was revoked), `xb` 
 
 | Command | Behavior |
 | - | - |
-| `xb auth login [--env <name>] [--no-browser]` | Signs in and creates a session, which becomes the current session. By default opens the local start URL in the browser and also prints that URL to standard error. `--no-browser` only prints the URL |
+| `xb auth login [--env <name>] [--no-browser]` | Signs in and creates a session, which becomes the current session. By default opens the authorize URL in the system browser and also prints that URL to standard error. `--no-browser` only prints the URL |
 | `xb auth login --with-token [--env <name>]` | Creates a session from an access token, which becomes the current session. Does not open the browser. In a terminal it prompts for the environment and the token. Otherwise it reads the token from standard input |
 | `xb auth status [--json]` | Lists all sessions: name, environment, username, sign-in method, whether it is current, whether it has expired, and where its credentials are stored |
 | `xb auth switch <session>` | Makes the given session current |
@@ -286,12 +273,12 @@ Output of `xb auth status --json`:
 
 On staging:
 
-1. After Account facades and the loopback backend change are merged and deployed, register the `cli` client
+1. After the backend implementation of the Account facades redesign is merged and deployed, register the `cli` client as a `native` app
 2. `xb auth login --env staging` signs in, `xb auth status` shows the session, and the credentials are in the system credential store
 3. After the access token expires, run several authenticated commands at once. All succeed and the session is still signed in afterwards
 4. Sign in again and choose another account on the authorize page to get a second session. Both `xb auth switch` and `--session` make commands run as the corresponding account
 5. Change the username on the web and sign in again. The existing session is renamed and no session is added
-6. Wait more than 60 seconds after the start URL is printed before opening it. Sign-in still succeeds
+6. Open the authorize URL a few minutes after it is printed. Sign-in still succeeds. Cancel on the authorize page, and `xb` reports that the sign-in did not complete and exits
 7. Sign in to a session again while a refresh for it is in progress. Commands use the new credentials afterwards
 8. Sign in where the credential store is not reachable. The credentials are saved to a file, and step 3 passes there too
 9. After `xb auth logout`, the old refresh token can no longer be used to refresh
