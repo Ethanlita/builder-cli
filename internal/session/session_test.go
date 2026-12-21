@@ -41,11 +41,11 @@ func TestUpsertNameCollision(t *testing.T) {
 	if s.Name != "alice@staging" {
 		t.Fatalf("name = %s", s.Name)
 	}
-	if len(renames) != 1 || renames[0] != (Rename{From: "alice@staging", To: "1@staging"}) {
+	if len(renames) != 1 || renames[0] != (Rename{From: "alice@staging", To: "id:1@staging"}) {
 		t.Fatalf("renames = %v", renames)
 	}
 	old, _ := c.Session(config.SessionKey{Environment: "staging", UserID: "1"})
-	if old.Name != "1@staging" {
+	if old.Name != "id:1@staging" {
 		t.Fatalf("old name = %s", old.Name)
 	}
 	// User 1 signs in again and gets its real name back.
@@ -113,5 +113,27 @@ func TestLoginCommand(t *testing.T) {
 	}
 	if got := LoginCommand("staging", config.MethodToken); got != "xb auth login --with-token --env staging" {
 		t.Error(got)
+	}
+}
+
+func TestUpsertNumericUsername(t *testing.T) {
+	// User 42 loses "alice" to user 7, then user 9 signs in with the
+	// username "42". Names stay unique.
+	c := &config.Config{}
+	Upsert(c, sess("staging", "42", "alice"))
+	Upsert(c, sess("staging", "7", "alice"))
+	Upsert(c, sess("staging", "9", "42"))
+	seen := map[string]bool{}
+	for _, s := range c.Sessions {
+		if seen[s.Name] {
+			t.Fatalf("duplicate name %s in %+v", s.Name, c.Sessions)
+		}
+		seen[s.Name] = true
+	}
+	if s, _ := c.SessionByName("42@staging"); s.UserID != "9" {
+		t.Fatalf("42@staging = %+v", s)
+	}
+	if s, _ := c.SessionByName("id:42@staging"); s.UserID != "42" {
+		t.Fatalf("id:42@staging = %+v", s)
 	}
 }

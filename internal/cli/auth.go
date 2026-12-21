@@ -108,12 +108,19 @@ func (a *App) loginWithToken(ctx context.Context, envName string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkEnvironmentUnchanged(c, e); err != nil {
+		return err
+	}
 	var oldStorage config.Storage
+	var oldCred *credential.Credential
 	if old, ok := c.Session(key); ok {
 		oldStorage = old.Storage
+		if cred, err := a.Store.Load(key, old.Storage); err == nil {
+			oldCred = &cred
+		}
 	}
 
-	res, err := a.Store.Save(key, credential.Credential{AccessToken: token})
+	res, err := a.Store.Save(key, credential.Credential{APIURL: e.APIURL, AccessToken: token})
 	if err != nil {
 		return clierr.Wrap(err, "could not save the credential")
 	}
@@ -124,6 +131,9 @@ func (a *App) loginWithToken(ctx context.Context, envName string) error {
 	var s config.Session
 	var renames []session.Rename
 	err = a.Dir.Update(ctx, func(c *config.Config) error {
+		if err := checkEnvironmentUnchanged(c, e); err != nil {
+			return err
+		}
 		s, renames = session.Upsert(c, config.Session{
 			Environment: e.Name,
 			UserID:      user.ID,
@@ -134,6 +144,20 @@ func (a *App) loginWithToken(ctx context.Context, envName string) error {
 		return nil
 	})
 	if err != nil {
+		// Put back what the session had before, or remove the new credential.
+		var rollbackErr error
+		if oldCred != nil && oldStorage == res.Storage {
+			rollbackErr = a.Store.Put(key, *oldCred, oldStorage)
+		} else {
+			rollbackErr = a.Store.Delete(key, res.Storage)
+		}
+		if rollbackErr != nil {
+			fmt.Fprintf(a.Err, "warning: could not undo saving the credential: %v\n", rollbackErr)
+		}
+		var ce *clierr.Error
+		if errors.As(err, &ce) {
+			return err
+		}
 		return clierr.Wrap(err, "could not save the session")
 	}
 	if oldStorage != "" && oldStorage != res.Storage {
@@ -145,6 +169,17 @@ func (a *App) loginWithToken(ctx context.Context, envName string) error {
 		fmt.Fprintf(a.Err, "Session %s is now shown as %s until it signs in again\n", r.From, r.To)
 	}
 	fmt.Fprintf(a.Out, "Signed in as %s\n", s.Name)
+	return nil
+}
+
+// checkEnvironmentUnchanged reports an error if environment e is no longer
+// defined in c with the same API URL.
+func checkEnvironmentUnchanged(c *config.Config, e env.Environment) error {
+	cur, ok := c.LookupEnvironment(e.Name)
+	if !ok || cur.APIURL != e.APIURL {
+		return clierr.New("environment %s was removed or changed while signing in", e.Name).
+			Run(session.LoginCommand(e.Name, config.MethodToken))
+	}
 	return nil
 }
 
@@ -400,11 +435,8 @@ func (a *App) logout(ctx context.Context, name string) error {
 		return session.NotFound(c, display)
 	}
 	removed := *s
-	if err := a.Store.Delete(key, removed.Storage); err != nil {
+	if err := a.Store.DeleteAll(key, removed.Storage); err != nil {
 		return clierr.Wrap(err, "could not delete the credential of "+removed.Name)
-	}
-	if removed.Storage != config.StorageFile {
-		_ = a.Store.Delete(key, config.StorageFile)
 	}
 	if err := a.Dir.Update(ctx, func(c *config.Config) error {
 		c.RemoveSession(key)

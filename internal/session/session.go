@@ -30,6 +30,13 @@ func Name(username, envName string) string {
 	return username + "@" + envName
 }
 
+// FallbackName returns "id:<user ID>@<environment>", the name a session takes
+// while another session in its environment has its name. Usernames cannot
+// contain ':', so it never equals a name from [Name].
+func FallbackName(userID, envName string) string {
+	return "id:" + userID + "@" + envName
+}
+
 // Rename records that a session's name changed because another session took
 // its name.
 type Rename struct {
@@ -39,7 +46,7 @@ type Rename struct {
 // Upsert adds s to c or replaces the session with the same key, and makes it
 // the current session. s.Name is set to "<username>@<environment>". Another
 // session in the same environment with that name is renamed to
-// "<user ID>@<environment>".
+// [FallbackName].
 func Upsert(c *config.Config, s config.Session) (config.Session, []Rename) {
 	s.Name = Name(s.Username, s.Environment)
 	var renames []Rename
@@ -52,7 +59,7 @@ func Upsert(c *config.Config, s config.Session) (config.Session, []Rename) {
 			continue
 		}
 		if other.Name == s.Name {
-			to := other.Key().String()
+			to := FallbackName(other.UserID, other.Environment)
 			renames = append(renames, Rename{From: other.Name, To: to})
 			other.Name = to
 		}

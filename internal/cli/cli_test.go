@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,13 +26,20 @@ type backend struct {
 	mu     sync.Mutex
 	tokens map[string][2]string // token -> {id, username}
 	srv    *httptest.Server
+	hits   int
+	// onUser, if set, runs before GET /user is answered.
+	onUser func()
+	// redirectTo, if set, is where GET /redirect points.
+	redirectTo string
 }
 
 func newBackend(t *testing.T) *backend {
 	b := &backend{tokens: map[string][2]string{}}
 	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
+		b.hits++
 		u, ok := b.tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+		onUser, redirectTo := b.onUser, b.redirectTo
 		b.mu.Unlock()
 		if !ok {
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -40,7 +49,12 @@ func newBackend(t *testing.T) *backend {
 		}
 		switch r.URL.Path {
 		case "/user":
+			if onUser != nil {
+				onUser()
+			}
 			json.NewEncoder(w).Encode(map[string]string{"id": u[0], "username": u[1]})
+		case "/redirect":
+			http.Redirect(w, r, redirectTo, http.StatusFound)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			w.Write([]byte(`{"code":40400,"msg":"Not found"}`))
@@ -66,15 +80,22 @@ type fakeKeyring struct {
 	mu    sync.Mutex
 	items map[string]string
 	err   error
+	// onSet, if set, runs after a successful Set.
+	onSet func()
 }
 
 func (k *fakeKeyring) Set(service, user, secret string) error {
 	k.mu.Lock()
-	defer k.mu.Unlock()
 	if k.err != nil {
+		k.mu.Unlock()
 		return k.err
 	}
 	k.items[service+"/"+user] = secret
+	onSet := k.onSet
+	k.mu.Unlock()
+	if onSet != nil {
+		onSet()
+	}
 	return nil
 }
 
@@ -146,7 +167,7 @@ func (h *harness) runWith(o runOpts, args ...string) result {
 		ReadPassword:    func() ([]byte, error) { return []byte(o.password), nil },
 		Getwd:           func() (string, error) { return h.wd, nil },
 		Dir:             h.dir,
-		Store:           &credential.Store{Dir: h.dir.CredentialsDir(), Keyring: h.keyring, KeyringTimeout: time.Second},
+		Store:           &credential.Store{Dir: h.dir.CredentialsDir(), Service: credential.Service, Keyring: h.keyring, KeyringTimeout: time.Second},
 		HTTPClient:      http.DefaultClient,
 		Version:         "test",
 	}
@@ -302,17 +323,17 @@ func TestRenameAndRelogin(t *testing.T) {
 	// User 2 takes over "alice2".
 	h.backend.issue("tok-2", "2", "alice2")
 	r := h.ok(h.run("tok-2\n", "auth", "login", "--with-token", "--env", "local"))
-	if !strings.Contains(r.err, "alice2@local is now shown as 1@local") {
+	if !strings.Contains(r.err, "alice2@local is now shown as id:1@local") {
 		t.Fatalf("stderr %q", r.err)
 	}
 	s = h.status()
-	if len(s.Sessions) != 2 || s.Sessions[0].Name != "1@local" || s.Sessions[1].Name != "alice2@local" {
+	if len(s.Sessions) != 2 || s.Sessions[0].Name != "id:1@local" || s.Sessions[1].Name != "alice2@local" {
 		t.Fatalf("status = %+v", s)
 	}
-	h.ok(h.run("", "auth", "switch", "1@local"))
+	h.ok(h.run("", "auth", "switch", "id:1@local"))
 	r = h.ok(h.run("", "api", "/user"))
 	if !strings.Contains(r.out, `"id":"1"`) {
-		t.Fatalf("api as 1@local: %s", r.out)
+		t.Fatalf("api as id:1@local: %s", r.out)
 	}
 }
 
@@ -391,7 +412,7 @@ func TestExpireKeepsNewerCredential(t *testing.T) {
 	h.backend.issue("tok-new", "1", "alice")
 	h.ok(h.run("tok-new\n", "auth", "login", "--with-token", "--env", "local"))
 
-	a := &App{Dir: h.dir, Store: &credential.Store{Dir: h.dir.CredentialsDir(), Keyring: h.keyring}}
+	a := &App{Dir: h.dir, Store: &credential.Store{Dir: h.dir.CredentialsDir(), Service: credential.Service, Keyring: h.keyring}}
 	c, _ := h.dir.Load()
 	err := a.expire(context.Background(), c.Sessions[0], "tok-old")
 	if clierr.Code(err) != clierr.ExitAuth || !strings.Contains(err.Error(), "signed in again") {
@@ -544,5 +565,147 @@ func TestUsageErrors(t *testing.T) {
 	r := h.ok(h.run("", "--help"))
 	if strings.Contains(r.out, "api") {
 		t.Fatalf("hidden api command listed:\n%s", r.out)
+	}
+}
+
+// replaceEnvironment makes local point at another backend, as if it was
+// removed and added again.
+func (h *harness) replaceEnvironment(name, apiURL string) {
+	h.t.Helper()
+	err := h.dir.Update(context.Background(), func(c *config.Config) error {
+		c.Environments = slices.DeleteFunc(c.Environments, func(e config.Environment) bool { return e.Name == name })
+		c.Environments = append(c.Environments, config.Environment{Name: name, APIURL: apiURL})
+		return nil
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func TestEnvironmentChangedDuringLogin(t *testing.T) {
+	h := newHarness(t)
+	h.backend.issue("tok-a", "1", "alice")
+
+	// Changed while GET /user is in flight: caught before saving.
+	h.backend.onUser = func() { h.replaceEnvironment("local", "https://other.example.com") }
+	h.fail(h.run("tok-a\n", "auth", "login", "--with-token", "--env", "local"), clierr.ExitError, "removed or changed while signing in")
+	if len(h.keyring.items) != 0 || len(h.status().Sessions) != 0 {
+		t.Fatalf("keyring %v, status %+v", h.keyring.items, h.status())
+	}
+	h.backend.onUser = nil
+	h.replaceEnvironment("local", h.backend.srv.URL)
+
+	// Changed after the credential is saved: caught when committing the
+	// session, and the new credential is removed.
+	h.keyring.onSet = func() { h.replaceEnvironment("local", "https://other.example.com") }
+	h.fail(h.run("tok-a\n", "auth", "login", "--with-token", "--env", "local"), clierr.ExitError, "removed or changed while signing in")
+	h.keyring.onSet = nil
+	if len(h.keyring.items) != 0 || len(h.status().Sessions) != 0 {
+		t.Fatalf("keyring %v, status %+v", h.keyring.items, h.status())
+	}
+}
+
+func TestFailedCommitRestoresPreviousCredential(t *testing.T) {
+	h := newHarness(t)
+	h.backend.issue("tok-1", "1", "alice")
+	h.backend.issue("tok-2", "1", "alice")
+	h.ok(h.run("tok-1\n", "auth", "login", "--with-token", "--env", "local"))
+
+	h.keyring.onSet = func() { h.replaceEnvironment("local", "https://other.example.com") }
+	h.fail(h.run("tok-2\n", "auth", "login", "--with-token", "--env", "local"), clierr.ExitError, "removed or changed")
+	h.keyring.onSet = nil
+	if got := h.keyring.items["xb/1@local"]; !strings.Contains(got, `"accessToken":"tok-1"`) {
+		t.Fatalf("credential after failed sign-in: %s", got)
+	}
+}
+
+func TestCredentialFromAnotherBackendIsNotSent(t *testing.T) {
+	h := newHarness(t)
+	h.backend.issue("tok-1", "1", "alice")
+	h.ok(h.run("tok-1\n", "auth", "login", "--with-token", "--env", "local"))
+	h.keyring.items["xb/1@local"] = `{"apiURL":"https://other.example.com","accessToken":"tok-1"}`
+	hits := h.backend.hits
+	h.fail(h.run("", "api", "/user"), clierr.ExitAuth, "issued by another backend")
+	if h.backend.hits != hits {
+		t.Fatal("the credential was sent")
+	}
+}
+
+func TestRedirectIsNotFollowed(t *testing.T) {
+	h := newHarness(t)
+	var leaked []string
+	var mu sync.Mutex
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		leaked = append(leaked, r.Header.Get("Authorization"))
+		mu.Unlock()
+	}))
+	defer other.Close()
+	h.backend.redirectTo = other.URL + "/user"
+	h.backend.issue("tok-1", "1", "alice")
+	h.ok(h.run("tok-1\n", "auth", "login", "--with-token", "--env", "local"))
+	h.fail(h.run("", "api", "/redirect"), clierr.ExitError, "HTTP 302")
+	if len(leaked) != 0 {
+		t.Fatalf("redirect followed: %v", leaked)
+	}
+}
+
+func TestUnreadableProjectConfig(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs Unix permissions")
+	}
+	h := newHarness(t)
+	h.backend.issue("tok-a", "1", "alice")
+	h.ok(h.run("tok-a\n", "auth", "login", "--with-token", "--env", "local2"))
+	h.projectIn("local")
+	path := filepath.Join(h.wd, ".xb", "config.json")
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(path, 0o644)
+	hits := h.backend.hits
+	h.fail(h.run("tok-a\n", "auth", "login", "--with-token"), clierr.ExitError, "could not read the project configuration")
+	h.fail(h.run("", "api", "/user"), clierr.ExitError, "could not read the project configuration")
+	if h.backend.hits != hits {
+		t.Fatal("a request was sent")
+	}
+}
+
+func TestExpireLeavesRecoveredCredential(t *testing.T) {
+	h := newHarness(t)
+	h.backend.issue("tok-1", "1", "alice")
+	h.ok(h.run("tok-1\n", "auth", "login", "--with-token", "--env", "local"))
+	a := &App{Dir: h.dir, Store: &credential.Store{Dir: h.dir.CredentialsDir(), Service: credential.Service, Keyring: h.keyring}}
+	c, _ := h.dir.Load()
+
+	// Found missing, but present again by the time the lock is held.
+	if err := a.expire(context.Background(), c.Sessions[0], ""); !strings.Contains(err.Error(), "signed in again") {
+		t.Fatalf("expire = %v", err)
+	}
+	// The credential cannot be read under the lock: nothing is deleted.
+	h.keyring.err = errors.New("locked")
+	if err := a.expire(context.Background(), c.Sessions[0], "tok-1"); clierr.Code(err) == clierr.ExitAuth {
+		t.Fatalf("expire = %v", err)
+	}
+	h.keyring.err = nil
+	if s := h.status(); !s.Sessions[0].SignedIn || len(h.keyring.items) != 1 {
+		t.Fatalf("status %+v, keyring %v", s, h.keyring.items)
+	}
+}
+
+func TestLogoutRemovesLeftoverKeyringEntry(t *testing.T) {
+	h := newHarness(t)
+	h.backend.issue("tok-1", "1", "alice")
+	h.keyring.err = errors.New("timed out")
+	h.ok(h.run("tok-1\n", "auth", "login", "--with-token", "--env", "local"))
+	h.keyring.err = nil
+	// A keyring write that completed after it timed out.
+	h.keyring.items["xb/1@local"] = `{"accessToken":"tok-1"}`
+	h.ok(h.run("", "auth", "logout"))
+	if len(h.keyring.items) != 0 {
+		t.Fatalf("keyring entry left: %v", h.keyring.items)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir.CredentialsDir(), "1@local")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("credential file left: %v", err)
 	}
 }

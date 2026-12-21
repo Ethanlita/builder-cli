@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -59,5 +60,28 @@ func TestGetNon2xx(t *testing.T) {
 	}
 	if _, err := (&Client{BaseURL: srv.URL}).Get(context.Background(), "x"); err == nil {
 		t.Fatal("Get with a relative path succeeded")
+	}
+}
+
+func TestRedirectNotFollowed(t *testing.T) {
+	var got string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Authorization")
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/user", http.StatusMovedPermanently)
+	}))
+	defer srv.Close()
+	_, err := (&Client{BaseURL: srv.URL, AccessToken: "secret", HTTPClient: http.DefaultClient}).Get(context.Background(), "/user")
+	var e *Error
+	if !errors.As(err, &e) || e.StatusCode != http.StatusMovedPermanently {
+		t.Fatalf("Get = %v", err)
+	}
+	if got != "" {
+		t.Fatalf("token sent to the redirect target: %q", got)
+	}
+	if http.DefaultClient.CheckRedirect != nil {
+		t.Fatal("the shared client was modified")
 	}
 }

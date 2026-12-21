@@ -136,7 +136,7 @@ xb env remove <name>
 
 Constraints on `xb env add`:
 
-- An environment name consists of lowercase letters, digits, `.`, `_`, and `-`, and starts with a letter or digit
+- An environment name consists of lowercase letters, digits, `.`, `_`, and `-`, and starts and ends with a letter or digit
 - `--api-url` must use `https`. `http` is allowed when the host is `127.0.0.1`, `[::1]`, or `localhost`, for a local backend
 
 ## Sessions
@@ -145,7 +145,7 @@ A session is an environment plus one account signed in to it. An environment can
 
 A session is identified by the environment name and the user ID. Usernames can be changed, so they are not used as identifiers. After getting tokens, `xb` requests `GET /user` for the user ID and the username.
 
-The name of a session is `<username>@<environment>`, for example `curator@staging`. It is used for display and for the `--session` flag. The name is updated to the current username at every sign-in, so signing in again after a rename updates the existing session and does not create another one. If the name from a sign-in equals the name of another session in the same environment (that account was renamed and someone else took its old username), the other session is renamed to `<user ID>@<environment>` until its next sign-in.
+The name of a session is `<username>@<environment>`, for example `curator@staging`. It is used for display and for the `--session` flag. The name is updated to the current username at every sign-in, so signing in again after a rename updates the existing session and does not create another one. If the name from a sign-in equals the name of another session in the same environment (that account was renamed and someone else took its old username), the other session is renamed to `id:<user ID>@<environment>` until its next sign-in. Usernames cannot contain `:`, so this name never equals the name of another session.
 
 `xb` keeps one current session. A successful `xb auth login` makes the new session current. `xb auth switch` changes the current session.
 
@@ -174,7 +174,7 @@ The same course has a different course ID in each environment. The mapping betwe
 
 ## Credential storage
 
-The credentials of a browser session are the refresh token, the access token, and the access token's expiry time. The credentials of a token session are that one access token. Both are stored the same way.
+The credentials of a browser session are the refresh token, the access token, and the access token's expiry time. The credentials of a token session are that one access token. Both are stored the same way. Credentials also record the API URL of the backend that issued them. If the session's environment has a different API URL, it is an authentication error and the token is not sent.
 
 By default credentials are kept in the system credential store, one entry per session: macOS Keychain, Windows Credential Manager, or the Linux Secret Service. If writing to the credential store fails at sign-in (no desktop session, not reachable from a sandbox), `xb` saves the credentials to a file instead and says so on standard error.
 

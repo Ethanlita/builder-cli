@@ -3,9 +3,12 @@ package project
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // ConfigFile is the path of the project configuration relative to the
@@ -42,6 +45,9 @@ func Find(dir string) (*Project, error) {
 				return nil, fmt.Errorf("%s does not name an environment", path)
 			}
 			return &Project{Root: dir, Environment: c.Environment}, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return nil, fmt.Errorf("read %s: %w", path, err)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

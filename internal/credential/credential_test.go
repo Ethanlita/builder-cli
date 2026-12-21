@@ -69,7 +69,7 @@ func (k *fakeKeyring) Delete(service, user string) error {
 var key = config.SessionKey{Environment: "staging", UserID: "42"}
 
 func newStore(t *testing.T, kr Keyring) *Store {
-	return &Store{Dir: filepath.Join(t.TempDir(), "credentials"), Keyring: kr, KeyringTimeout: time.Second}
+	return &Store{Dir: filepath.Join(t.TempDir(), "credentials"), Service: Service, Keyring: kr, KeyringTimeout: time.Second}
 }
 
 func TestKeychain(t *testing.T) {
@@ -176,5 +176,44 @@ func TestKeyringUnavailableOnLoad(t *testing.T) {
 	}
 	if err := s.Delete(key, config.StorageKeychain); !errors.Is(err, ErrKeyringUnavailable) {
 		t.Fatalf("Delete = %v", err)
+	}
+}
+
+func TestNewStoreServicePerDirectory(t *testing.T) {
+	def, err := config.UserDefaultDir()
+	if err != nil {
+		t.Skip(err)
+	}
+	if s := NewStore(def); s.Service != Service {
+		t.Fatalf("default directory service = %q", s.Service)
+	}
+	a, b := NewStore(config.Dir(t.TempDir())), NewStore(config.Dir(t.TempDir()))
+	if a.Service == Service || a.Service == b.Service {
+		t.Fatalf("services %q and %q", a.Service, b.Service)
+	}
+}
+
+func TestDeleteAll(t *testing.T) {
+	kr := newFakeKeyring()
+	s := newStore(t, kr)
+	if err := s.Put(key, Credential{AccessToken: "t"}, config.StorageKeychain); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(key, Credential{AccessToken: "t"}, config.StorageFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteAll(key, config.StorageFile); err != nil {
+		t.Fatal(err)
+	}
+	if len(kr.items) != 0 {
+		t.Fatalf("keyring %v", kr.items)
+	}
+	if _, err := s.Load(key, config.StorageFile); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("file: %v", err)
+	}
+	// An unreachable keyring does not fail deleting a file credential.
+	kr.err = errors.New("no D-Bus")
+	if err := s.DeleteAll(key, config.StorageFile); err != nil {
+		t.Fatal(err)
 	}
 }

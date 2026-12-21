@@ -53,6 +53,10 @@ func (a *App) authenticate(ctx context.Context, sessionFlag string) (*authentica
 	cred, err := a.Store.Load(s.Key(), s.Storage)
 	switch {
 	case err == nil:
+		if cred.APIURL != e.APIURL {
+			return nil, clierr.Auth("the credential of session %s was issued by another backend than %s", s.Name, e.APIURL).
+				Run(session.LoginCommand(s.Environment, s.Method))
+		}
 		return &authenticated{Session: *s, Env: e, Credential: cred}, nil
 	case errors.Is(err, credential.ErrNotFound):
 		return nil, a.expire(ctx, *s, "")
@@ -67,38 +71,54 @@ func (a *App) authenticate(ctx context.Context, sessionFlag string) (*authentica
 	}
 }
 
-// expire deletes the credential of s and marks s expired, unless the session
-// signed in again with another access token than usedToken in the meantime.
-// An empty usedToken expires s regardless. It returns the error to report.
+// expire deletes the credential of s and marks s expired. usedToken is the
+// access token the backend rejected, or empty if the credential was found
+// missing. Nothing is changed if the session's credential, read again under
+// the session lock, is no longer the one that failed, or cannot be read.
 func (a *App) expire(ctx context.Context, s config.Session, usedToken string) error {
 	expiredErr := session.Expired(&s)
+	retryErr := clierr.Auth("session %s signed in again while this command ran; run the command again", s.Name)
 	key := s.Key()
 	l, err := lock.Acquire(ctx, a.Dir.SessionLockFile(key), lock.DefaultTimeout)
 	if err != nil {
-		return expiredErr
+		return clierr.Wrap(err, "could not mark session "+s.Name+" as expired")
 	}
 	defer l.Release()
 
-	c, err := a.Dir.Load()
+	c, err := a.loadConfig()
 	if err != nil {
-		return expiredErr
+		return err
 	}
 	cur, ok := c.Session(key)
 	if !ok {
+		return clierr.Auth("session %s was signed out while this command ran", s.Name)
+	}
+	if cur.Expired {
 		return expiredErr
 	}
-	if usedToken != "" {
-		cred, err := a.Store.Load(key, cur.Storage)
-		if err == nil && cred.AccessToken != usedToken {
-			return clierr.Auth("the request was rejected, but session %s has signed in again since; retry the command", s.Name)
+	cred, err := a.Store.Load(key, cur.Storage)
+	switch {
+	case err == nil:
+		if usedToken == "" || cred.AccessToken != usedToken {
+			return retryErr
 		}
+	case errors.Is(err, credential.ErrNotFound):
+		if usedToken != "" && cur.Storage != s.Storage {
+			return retryErr
+		}
+	default:
+		return clierr.Wrap(err, "could not read the credential of "+s.Name)
 	}
-	_ = a.Store.Delete(key, cur.Storage)
-	_ = a.Dir.Update(ctx, func(c *config.Config) error {
+	if err := a.Store.DeleteAll(key, cur.Storage); err != nil {
+		return clierr.Wrap(err, "could not delete the credential of "+s.Name)
+	}
+	if err := a.Dir.Update(ctx, func(c *config.Config) error {
 		if s, ok := c.Session(key); ok {
 			s.Expired = true
 		}
 		return nil
-	})
+	}); err != nil {
+		return clierr.Wrap(err, "could not mark session "+s.Name+" as expired")
+	}
 	return expiredErr
 }

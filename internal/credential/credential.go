@@ -18,7 +18,8 @@ import (
 	"github.com/goplus/builder-cli/internal/fsutil"
 )
 
-// Service is the service name of xb's entries in the system credential store.
+// Service is the service name of xb's entries in the system credential store
+// for the default configuration directory.
 const Service = "xb"
 
 // DefaultKeyringTimeout is how long a call to the system credential store
@@ -34,8 +35,11 @@ var (
 )
 
 // Credential is what a session authenticates with. A session signed in with
-// a token has only AccessToken.
+// a token has only APIURL and AccessToken.
 type Credential struct {
+	// APIURL is the backend the credential was issued by. It is only sent to
+	// that backend.
+	APIURL               string     `json:"apiURL"`
 	AccessToken          string     `json:"accessToken"`
 	AccessTokenExpiresAt *time.Time `json:"accessTokenExpiresAt,omitempty"`
 	RefreshToken         string     `json:"refreshToken,omitempty"`
@@ -75,6 +79,8 @@ func (SystemKeyring) Delete(service, user string) error {
 type Store struct {
 	// Dir is the directory of credential files.
 	Dir string
+	// Service is the service name of the entries in Keyring.
+	Service string
 	// Keyring is the system credential store.
 	Keyring Keyring
 	// KeyringTimeout bounds each call to Keyring.
@@ -82,9 +88,16 @@ type Store struct {
 }
 
 // NewStore returns a Store using the system credential store and the
-// credential files under d.
+// credential files under d. Entries in the system credential store are named
+// by [Service] for the default configuration directory, and by
+// "<Service>:<d>" for any other, so that configuration directories do not
+// share credentials.
 func NewStore(d config.Dir) *Store {
-	return &Store{Dir: d.CredentialsDir(), Keyring: SystemKeyring{}, KeyringTimeout: DefaultKeyringTimeout}
+	service := Service
+	if def, err := config.UserDefaultDir(); err != nil || def != d {
+		service = Service + ":" + string(d)
+	}
+	return &Store{Dir: d.CredentialsDir(), Service: service, Keyring: SystemKeyring{}, KeyringTimeout: DefaultKeyringTimeout}
 }
 
 // SaveResult describes where [Store.Save] stored a credential.
@@ -98,21 +111,33 @@ type SaveResult struct {
 // Save stores c for session k in the system credential store, or in a file if
 // that fails.
 func (s *Store) Save(k config.SessionKey, c Credential) (SaveResult, error) {
-	data, err := json.Marshal(c)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	keyringErr := s.keyring(func() error { return s.Keyring.Set(Service, k.String(), string(data)) })
+	keyringErr := s.Put(k, c, config.StorageKeychain)
 	if keyringErr == nil {
 		return SaveResult{Storage: config.StorageKeychain}, nil
 	}
-	if err := fsutil.MkdirPrivate(s.Dir); err != nil {
-		return SaveResult{}, fmt.Errorf("%w (system credential store: %v)", err, keyringErr)
-	}
-	if err := fsutil.WriteFileAtomic(s.file(k), data); err != nil {
+	if err := s.Put(k, c, config.StorageFile); err != nil {
 		return SaveResult{}, fmt.Errorf("%w (system credential store: %v)", err, keyringErr)
 	}
 	return SaveResult{Storage: config.StorageFile, KeyringErr: keyringErr}, nil
+}
+
+// Put stores c for session k in storage.
+func (s *Store) Put(k config.SessionKey, c Credential, storage config.Storage) error {
+	data, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	switch storage {
+	case config.StorageKeychain:
+		return s.keyring(s.KeyringTimeout, func() error { return s.Keyring.Set(s.Service, k.String(), string(data)) })
+	case config.StorageFile:
+		if err := fsutil.MkdirPrivate(s.Dir); err != nil {
+			return err
+		}
+		return fsutil.WriteFileAtomic(s.file(k), data)
+	default:
+		return fmt.Errorf("unknown credential storage %q", storage)
+	}
 }
 
 // Load reads the credential of session k from storage.
@@ -121,8 +146,8 @@ func (s *Store) Load(k config.SessionKey, storage config.Storage) (Credential, e
 	switch storage {
 	case config.StorageKeychain:
 		var secret string
-		err := s.keyring(func() (err error) {
-			secret, err = s.Keyring.Get(Service, k.String())
+		err := s.keyring(s.KeyringTimeout, func() (err error) {
+			secret, err = s.Keyring.Get(s.Service, k.String())
 			return err
 		})
 		if errors.Is(err, ErrNotFound) {
@@ -157,9 +182,31 @@ func (s *Store) Load(k config.SessionKey, storage config.Storage) (Credential, e
 // Delete removes the credential of session k from storage. A missing
 // credential is not an error.
 func (s *Store) Delete(k config.SessionKey, storage config.Storage) error {
+	return s.delete(k, storage, s.KeyringTimeout)
+}
+
+// DeleteAll removes the credential of session k from storage, and also tries
+// the other storage, where a credential may remain from an earlier sign-in or
+// from a call to the system credential store that completed after it timed
+// out. Only the error from storage is returned.
+func (s *Store) DeleteAll(k config.SessionKey, storage config.Storage) error {
+	if err := s.delete(k, storage, s.KeyringTimeout); err != nil {
+		return err
+	}
+	if storage == config.StorageKeychain {
+		_ = s.delete(k, config.StorageFile, 0)
+	} else {
+		_ = s.delete(k, config.StorageKeychain, min(s.KeyringTimeout, bestEffortKeyringTimeout))
+	}
+	return nil
+}
+
+const bestEffortKeyringTimeout = 3 * time.Second
+
+func (s *Store) delete(k config.SessionKey, storage config.Storage, timeout time.Duration) error {
 	switch storage {
 	case config.StorageKeychain:
-		err := s.keyring(func() error { return s.Keyring.Delete(Service, k.String()) })
+		err := s.keyring(timeout, func() error { return s.Keyring.Delete(s.Service, k.String()) })
 		if err == nil || errors.Is(err, ErrNotFound) {
 			return nil
 		}
@@ -175,18 +222,18 @@ func (s *Store) file(k config.SessionKey) string {
 	return filepath.Join(s.Dir, k.String())
 }
 
-func (s *Store) keyring(fn func() error) error {
-	if s.KeyringTimeout <= 0 {
+func (s *Store) keyring(timeout time.Duration, fn func() error) error {
+	if timeout <= 0 {
 		return fn()
 	}
 	done := make(chan error, 1)
 	go func() { done <- fn() }()
-	t := time.NewTimer(s.KeyringTimeout)
+	t := time.NewTimer(timeout)
 	defer t.Stop()
 	select {
 	case err := <-done:
 		return err
 	case <-t.C:
-		return fmt.Errorf("no response within %s", s.KeyringTimeout)
+		return fmt.Errorf("no response within %s", timeout)
 	}
 }

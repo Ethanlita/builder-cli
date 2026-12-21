@@ -156,8 +156,8 @@ func (c *Config) RemoveSession(k SessionKey) {
 // Dir is the configuration directory of xb.
 type Dir string
 
-// DefaultDir returns the directory named by $XB_CONFIG_DIR, or xb under the
-// user configuration directory.
+// DefaultDir returns the directory named by $XB_CONFIG_DIR, or else
+// [UserDefaultDir].
 func DefaultDir() (Dir, error) {
 	if d := os.Getenv(DirEnv); d != "" {
 		abs, err := filepath.Abs(d)
@@ -166,6 +166,11 @@ func DefaultDir() (Dir, error) {
 		}
 		return Dir(abs), nil
 	}
+	return UserDefaultDir()
+}
+
+// UserDefaultDir returns xb under the user configuration directory.
+func UserDefaultDir() (Dir, error) {
 	d, err := os.UserConfigDir()
 	if err != nil {
 		return "", err

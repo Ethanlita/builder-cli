@@ -18,6 +18,9 @@ func TestValidateName(t *testing.T) {
 		{"a/b", false},
 		{"a@b", false},
 		{"a b", false},
+		{"dev.", false},
+		{"dev-", false},
+		{"a", true},
 	} {
 		if err := ValidateName(tt.name); (err == nil) != tt.ok {
 			t.Errorf("ValidateName(%q) = %v, want ok=%v", tt.name, err, tt.ok)

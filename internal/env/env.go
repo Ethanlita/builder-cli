@@ -54,12 +54,12 @@ func Names(envs []Environment) []string {
 	return names
 }
 
-var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`)
 
 // ValidateName reports whether name is a valid environment name.
 func ValidateName(name string) error {
 	if !nameRE.MatchString(name) {
-		return fmt.Errorf("invalid environment name %q: use lowercase letters, digits, '.', '_' and '-', starting with a letter or digit", name)
+		return fmt.Errorf("invalid environment name %q: use lowercase letters, digits, '.', '_' and '-', starting and ending with a letter or digit", name)
 	}
 	return nil
 }

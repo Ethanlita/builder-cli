@@ -74,10 +74,13 @@ func (c *Client) Get(ctx context.Context, path string) (*Response, error) {
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	}
-	hc := c.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: DefaultTimeout}
+	hc := http.Client{Timeout: DefaultTimeout}
+	if c.HTTPClient != nil {
+		hc = *c.HTTPClient
 	}
+	// Redirects are not followed, so the token never leaves the configured
+	// backend; a 3xx is returned as an [*Error].
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
